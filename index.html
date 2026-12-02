@@ -25,8 +25,12 @@
     .logo { width:42px;height:42px;border-radius:13px;display:grid;place-items:center;background:#e7eef1;color:#5b8196;font-size:23px;font-weight:750; }
     h1 { font-size:18px;letter-spacing:-.025em;line-height:1.2;margin:0; }
     .sub { font-size:12px;color:var(--muted);margin-top:3px; }
-    .status {display:flex; align-items:center;gap:8px; color:#587870;font-size:12px;white-space:nowrap;}
-    .status .dot { width:8px;height:8px;border-radius:50%;background:#55a28b; }
+    /* The sync indicator must NEVER resize the header on narrow tablets. */
+    .status {display:flex;align-items:center;gap:6px;color:#587870;font-size:12px;white-space:nowrap;
+      flex:0 0 118px;width:118px;min-width:0;max-width:118px;overflow:hidden;overflow-anchor:none;}
+    .status .dot { flex:0 0 8px;width:8px;height:8px;border-radius:50%;background:#55a28b; }
+    #statusText {display:block;min-width:0;overflow:hidden;white-space:nowrap;text-overflow:ellipsis;line-height:20px;}
+
     .shell { max-width:1320px; margin:0 auto; padding:22px 18px 45px; display:grid; grid-template-columns:minmax(0,1fr) 260px;gap:24px; align-items:start; }
     .main {min-width:0;}
     .navigation { display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin:0 0 14px; }
@@ -618,6 +622,11 @@
     .cloud-user button {border:1px solid #b4cad0;border-radius:9px;background:#e9f2f2;padding:7px 10px;font-size:12px;color:#2f596b;}
     .cloud-transfer {background:#e8f1ee;border:1px solid #c2d7d1;border-radius:12px;margin-bottom:14px;padding:12px 14px;font-size:13px;color:#315d62;display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;}
     .cloud-transfer[hidden] {display:none !important;}
+    /* Remote-change notice floats above the page instead of shifting the paper. */
+    #cloudSyncAlert {position:fixed;bottom:15px;right:15px;left:auto;z-index:55;
+      width:min(330px,calc(100vw - 30px));max-width:calc(100vw - 30px);margin:0;
+      box-shadow:0 8px 26px rgba(48,70,72,.19);}
+
     .cloud-transfer button {background:#dceee8;border:1px solid #9dbeb2;border-radius:9px;padding:8px 10px;color:#285d57;font-weight:700;}
     @media(max-width:660px){.login-card{padding:23px 18px}.cloud-user{flex-basis:100%;justify-content:flex-start;}}
 </style>
@@ -1047,7 +1056,16 @@
       function fromIso(str){const m=/^(\d{4})-(\d{2})-(\d{2})$/.exec(str||'');if(!m)return null;const d=new Date(+m[1],+m[2]-1,+m[3],12);return iso(d)===str?d:null;}
       function offsetDate(d,n){const x=atMidnight(d);x.setDate(x.getDate()+n);return x;}
       function msg(t){const el=$('toast');el.textContent=t;el.classList.add('show');clearTimeout(toastTimeout);toastTimeout=setTimeout(()=>el.classList.remove('show'),3000);}
-      function setStatus(t,warning=false){$('statusText').textContent=t;document.querySelector('#saveStatus .dot').style.background=warning?'#ce9b60':'#55a28b';}
+      function setStatus(t,warning=false){
+        // Cloud persistence owns the saved/pending state; page loads should not
+        // replace it with a long 'synchronization' message on every action.
+        if(!warning && /сохранен|сохранён|сохранена|сохранены|сохранено|синхронизац|сохранена|запись месяца|цели сохранены/i.test(t))return;
+        const el=$('statusText');if(!el)return;
+        const small=/изменения не сохранены/i.test(t)?'Пишу…':String(t).length>16?String(t).slice(0,14)+'…':String(t);
+        if(el.textContent!==small)el.textContent=small;
+        el.title=t;
+        const dot=document.querySelector('#saveStatus .dot');if(dot)dot.style.background=warning?'#ce9b60':'#55a28b';
+      }
       function svgEl(tag,attributes){const x=document.createElementNS('http://www.w3.org/2000/svg',tag);for(const [k,v] of Object.entries(attributes))x.setAttribute(k,String(v));return x;}
       function buildTemplate(){
         const svg=$('template');
@@ -2164,7 +2182,7 @@
   </script>
   <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.119.2/dist/umd/supabase.js"></script>
   <script>
-/* My Planner v2.4. Faster persistent session and automatic sync.
+/* My Planner v2.6. Quiet background sync and stable tablet layout.
    All secrets stay on Supabase. The browser uses ONLY the publishable API key.
    Existing pre-account localStorage entries remain untouched until their owner imports them.
 */
@@ -2180,6 +2198,9 @@
   let api, user = null, prefix = '', outboxKey = '', outbox = {};
   let initialized = false, starting = false, quitting = false, syncing = false, pulling = false, timer = null, recovery = false;
   let lastLocalEdit = 0, lastInteraction = 0, remoteChangesWaiting = false, refreshInterval = null, remoteReloadTimer = null;
+  let lastCloudPoll = 0;
+  const SAVE_AFTER_IDLE_MS = 3500;
+  const POLL_INTERVAL_MS = 30000;
   // A mobile browser may restore the login session before the remote database responds.
   // The UI must not clear the existing session simply because getUser() is slow.
   ['pointerdown','pointerup','keydown','input'].forEach(type => document.addEventListener(type, () => {lastInteraction=Date.now();}, {capture:true,passive:true}));
@@ -2188,9 +2209,17 @@
 
   function authMessage(text, good=false) {message.textContent=text;message.classList.toggle('ok',good);}
   function syncMessage(text, warning=false) {
-    if (!syncLabel) return;
-    syncLabel.textContent=text;
-    const dot = document.querySelector('#saveStatus .dot');
+    if(!syncLabel)return;
+    // Stable, compact badge: never change the header's dimensions during sync.
+    let short='✓ В облаке';
+    if(/нет связи|недоступно|ошибк/i.test(text))short='Нет сети';
+    else if(/ожида|очеред|перенос/i.test(text))short='В очереди';
+    else if(/загружа|проверя|подключ/i.test(text))short='Загружаю…';
+    else if(/сохраня|синхронизац.*[.…]|синхронизац…/i.test(text) && !/сохранено|синхронизированы/i.test(text))short='Сохраняю…';
+    else if(/получен|обновля/i.test(text))short='Обновление';
+    if(syncLabel.textContent!==short)syncLabel.textContent=short;
+    syncLabel.title=text;
+    const dot=document.querySelector('#saveStatus .dot');
     if(dot)dot.style.background=warning?'#ce9b60':'#55a28b';
   }
   function asError(error) {
@@ -2229,7 +2258,12 @@
   };
   window.PlannerCloud=store;
 
-  function scheduleFlush() {if(timer)clearTimeout(timer);timer=setTimeout(flush,950);}
+  function scheduleFlush() {
+    // Wait until stylus/keyboard activity settles; consecutive strokes become
+    // one batched write instead of a request after every short pause.
+    if(timer)clearTimeout(timer);
+    timer=setTimeout(()=>{timer=null;void flush();},SAVE_AFTER_IDLE_MS);
+  }
   async function flush() {
     if(!user||syncing||!Object.keys(outbox).length)return !Object.keys(outbox).length;
     syncing=true;
@@ -2248,7 +2282,13 @@
     }catch(err){
       syncMessage('Нет связи — изменения ожидают синхронизации',true);
       return false;
-    }finally{syncing=false;if(Object.keys(outbox).length&&navigator.onLine){timer=setTimeout(flush,7000);}}
+    }finally{
+      syncing=false;
+      if(Object.keys(outbox).length && navigator.onLine){
+        if(timer)clearTimeout(timer);
+        timer=setTimeout(()=>{timer=null;void flush();},7000);
+      }
+    }
   }
 
   function tryApplyRemote() {
@@ -2257,7 +2297,7 @@
     const editingField=['INPUT','TEXTAREA','SELECT'].includes(document.activeElement?.tagName);
     const safe=document.visibilityState==='visible' &&
       !editingField && !syncing && !pulling && !Object.keys(outbox).length &&
-      Date.now()-Math.max(lastInteraction,lastLocalEdit)>6500;
+      Date.now()-Math.max(lastInteraction,lastLocalEdit)>16000;
     if(safe) {
       syncMessage('✓ Получены записи с другого устройства');
       window.location.reload();
@@ -2346,14 +2386,15 @@
       window.location.reload();
     }catch(err){app.hidden=false;quitting=false;alert('Не удалось выйти: '+asError(err));}
   }
-  async function refresh(){
+  async function refresh(force=false){
     if(!initialized||!user||syncing||pulling||quitting)return;
-    try {
-      if(Object.keys(outbox).length && !await flush())return;
-      await pull(false);
-    } catch(err) {
-      syncMessage('Нет связи с облаком — записи на устройстве сохранены',true);
-    }
+    // Do not fetch or redraw while the owner is writing on the tablet.
+    if(Date.now()-lastLocalEdit<5500 || Date.now()-lastInteraction<4000)return;
+    if(Date.now()-lastCloudPoll<(force?12000:POLL_INTERVAL_MS))return;
+    if(Object.keys(outbox).length){scheduleFlush();return;}
+    lastCloudPoll=Date.now();
+    try{await pull(false);}
+    catch(err){syncMessage('Нет связи с облаком — записи на устройстве сохранены',true);}
   }
   async function startApp(authorizedUser){
     if(initialized||starting)return;
@@ -2394,17 +2435,17 @@
       if(Object.keys(outbox).length)scheduleFlush();
       void pull(true).catch(()=>syncMessage('Облако временно недоступно — локальные записи сохранены',true));
       if(refreshInterval)clearInterval(refreshInterval);
-      refreshInterval=setInterval(refresh,9000);
+      refreshInterval=setInterval(()=>{void refresh();},POLL_INTERVAL_MS);
       document.addEventListener('visibilitychange',()=>{
         if(document.visibilityState==='visible') {
           if(remoteChangesWaiting)tryApplyRemote();
-          else void refresh();
+          else void refresh(true);
         }
       });
-      window.addEventListener('online',refresh);
+      window.addEventListener('online',()=>{void refresh(true);});
       window.addEventListener('focus',()=>{
         if(remoteChangesWaiting)tryApplyRemote();
-        else if(Date.now()-lastLocalEdit>2500)void refresh();
+        else if(Date.now()-lastLocalEdit>5500)void refresh(true);
       });
     } catch(err){
       initialized=false;app.hidden=true;gate.hidden=false;
